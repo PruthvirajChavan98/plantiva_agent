@@ -1,0 +1,43 @@
+# Keep build context lean.
+
+.git/
+.gitignore
+
+# Environment — secrets must never enter the image layers.
+.env
+.env.*
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.so
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage*
+htmlcov/
+
+# Build artifacts
+dist/
+build/
+*.egg-info/
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+
+# Project meta (not needed inside the image)
+tasks/
+docs/
+CLAUDE.md
+AGENTS.md
+hey_plantiva.md
+
+# Docker meta (self)
+docker-compose.yml
+docker-compose.*.yml
+.dockerignore

@@ -1,0 +1,134 @@
+# Plantiva production compose — intended for a single-host VPS deploy.
+#
+# Differences from docker-compose.yml (dev):
+# - No host ports for Postgres / Redis — only reachable within the
+#   plantiva_net bridge network. Caddy is the ONLY public-facing
+#   container (binds 80 + 443).
+# - `env_file: .env.prod` (separate from the dev `.env`).
+# - Caddy reverse proxy with TLS via built-in ACME; routes only
+#   /webhook/* + /health to the app (see docker/caddy/Caddyfile).
+# - Image digests are identical to dev for reproducibility; update
+#   alongside docker-compose.yml in a single change when bumping.
+# - `restart: always` (dev uses `unless-stopped`) — host reboot should
+#   bring the stack back up even if it crashed clean.
+#
+# Operator runbook:
+#   1. Populate .env.prod from .env.prod.example.
+#   2. Point DNS `plantiva.example.com` A-record at the host.
+#   3. Edit docker/caddy/Caddyfile — replace placeholder hostname + email.
+#   4. `docker compose -f docker-compose.prod.yml up -d`
+#   5. Register the Razorpay webhook in their dashboard, copy the
+#      generated secret into .env.prod, restart the `app` service.
+#   6. Register the WAHA instance for the business number, verify
+#      `/health` returns green.
+
+services:
+  postgres:
+    image: postgres:16.6-bookworm
+    container_name: plantiva-postgres-prod
+    restart: always
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-plantiva}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD required in .env.prod}
+      POSTGRES_DB: ${POSTGRES_DB:-plantiva}
+      TZ: UTC
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/001-pgcrypto.sql:ro
+    # NO host port mapping — Postgres is internal-only in prod.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-plantiva} -d ${POSTGRES_DB:-plantiva}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    networks:
+      - plantiva_net
+
+  redis-stack:
+    image: redis/redis-stack:7.4.0-v3
+    container_name: plantiva-redis-prod
+    restart: always
+    volumes:
+      - redis_data:/data
+    # NO host port mapping.
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli PING | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    networks:
+      - plantiva_net
+
+  waha:
+    image: devlikeapro/waha@sha256:890944358ed7883ff6887e6acb3cff65a6c9483bfcc71021718d032ee2a1a0b0
+    container_name: plantiva-waha-prod
+    restart: always
+    environment:
+      WHATSAPP_HOOK_URL: http://app:8000/webhook/whatsapp
+      WHATSAPP_HOOK_EVENTS: message
+      WHATSAPP_API_KEY: ${WAHA_API_KEY:?WAHA_API_KEY required in .env.prod}
+      TZ: UTC
+    volumes:
+      - waha_data:/app/.sessions
+    # NO host port mapping — WAHA talks to the app only over the bridge.
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/sessions >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    networks:
+      - plantiva_net
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: plantiva-app-prod
+    restart: always
+    env_file:
+      - .env.prod
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis-stack:
+        condition: service_healthy
+    # NO host port mapping — Caddy proxies from the bridge network.
+    healthcheck:
+      test: ["CMD-SHELL", "python -c 'import urllib.request,sys; sys.exit(0 if urllib.request.urlopen(\"http://localhost:8000/health\", timeout=2).status==200 else 1)' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    networks:
+      - plantiva_net
+
+  caddy:
+    image: caddy:2.8.4-alpine
+    container_name: plantiva-caddy-prod
+    restart: always
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./docker/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data          # TLS certs + ACME account state
+      - caddy_config:/config
+    depends_on:
+      app:
+        condition: service_healthy
+    networks:
+      - plantiva_net
+
+volumes:
+  pg_data:
+  redis_data:
+  waha_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  plantiva_net:
+    driver: bridge

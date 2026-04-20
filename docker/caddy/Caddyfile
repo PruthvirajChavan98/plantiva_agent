@@ -1,0 +1,54 @@
+# Plantiva production reverse proxy.
+#
+# Exposes ONLY the webhook surfaces (WAHA + Razorpay) and the `/health`
+# readiness probe to the public internet. Everything else — `/api/v1/*`
+# internal APIs, `/docs`, checkpointer state, etc. — stays inside the
+# Docker network, reachable only to the app container.
+#
+# Auth is still enforced inside the app:
+#   - /webhook/whatsapp   → HMAC over WAHA_API_KEY
+#   - /webhook/razorpay   → HMAC over RAZORPAY_WEBHOOK_SECRET
+#   - /health             → unauthenticated (no sensitive data)
+#   - /api/v1/*           → NOT routed here; deny-by-default 404
+#
+# TLS terminated by Caddy's built-in ACME. Update `plantiva.example.com`
+# + the `email` line to real values before deploying. TLS certs live in
+# the `caddy_data` named volume (mounted in docker-compose.prod.yml).
+
+{
+	# Replace before production deploy — ACME uses this for expiry
+	# notifications. Keep placeholder in-repo.
+	email ops@plantiva.example.com
+}
+
+# --- Primary virtual host ---
+plantiva.example.com {
+	# Allow-list: only these prefixes reach the app. Everything else
+	# returns 404 so scanners don't fingerprint us via error pages.
+	@public {
+		path /webhook/whatsapp /webhook/razorpay /health
+	}
+	handle @public {
+		# X-Forwarded-For / X-Forwarded-Proto are passed through
+		# automatically by Caddy's reverse_proxy.
+		reverse_proxy app:8000 {
+			# Hard request-body cap — incoming webhook payloads are
+			# ≤10 KB in practice. Reject anything larger early.
+			transport http {
+				read_buffer 16384
+			}
+		}
+	}
+
+	# Everything else: silently 404. Do NOT leak server identity.
+	handle {
+		respond "Not Found" 404
+	}
+
+	# Minimal access log. Tokens and signature headers are masked by
+	# the structlog redactor in the app; this log is Caddy-level only.
+	log {
+		output stdout
+		format json
+	}
+}

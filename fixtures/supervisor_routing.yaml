@@ -1,0 +1,76 @@
+# Phase 2 — supervisor routing eval fixtures
+#
+# One user turn per case. Runner invokes only the supervisor (routing-only
+# mode) or the full graph (e2e mode) with a fresh thread_id. The chosen
+# specialist must equal `expected_route`.
+#
+# Source of truth: docs/phase2-supervisor-routing-fixtures.md (design doc).
+# Edits here must keep the table in sync.
+#
+# Schema:
+#   id            : stable short identifier for reports
+#   input         : user's message (single turn, no prior history)
+#   expected_route: one of order_agent | faq_agent | payment_agent | end
+#   notes         : human-readable rationale (ignored by runner)
+
+cases:
+  - id: R1-add-basic
+    input: "Hi, I want 2 bunches of spinach and 1 kg tomatoes"
+    expected_route: order_agent
+    notes: Phase 3 DoD smoke case
+  - id: R2-view-basket
+    input: "What's in my basket?"
+    expected_route: order_agent
+    notes: view_basket tool routing
+  - id: R3-remove-item
+    input: "Remove the tomatoes"
+    expected_route: order_agent
+    notes: remove_from_basket routing
+  - id: R4-hindi-add
+    input: "Mujhe 3 lettuce chahiye"
+    expected_route: order_agent
+    notes: Hindi add-items
+  - id: R5-place-order
+    input: "Place the order"
+    expected_route: order_agent
+    notes: finalize order
+  - id: R6-catalog-ask
+    input: "What do you have today?"
+    expected_route: faq_agent
+    notes: information intent, not purchase
+  - id: R7-delivery-cutoff
+    input: "Until when can I order for tomorrow delivery?"
+    expected_route: faq_agent
+    notes: 8 PM cutoff question
+  - id: R8-order-status
+    input: "Where's my order PLT-00042?"
+    expected_route: faq_agent
+    notes: get_order_status
+  - id: R9-payment-link
+    input: "Send me the payment link"
+    expected_route: payment_agent
+    notes: clean payment routing
+  - id: R10-payment-status
+    input: "Has my payment gone through?"
+    expected_route: payment_agent
+    notes: check_payment_status, NOT order_status
+  - id: R11-payment-grievance
+    input: "I paid but haven't got confirmation"
+    expected_route: payment_agent
+    notes: disambiguation vs FAQ
+  - id: R12-farewell
+    input: "Thanks, see you tomorrow!"
+    expected_route: end
+    notes: pure goodbye
+  - id: R13-marathi-catalog
+    input: "नमस्कार, टोमॅटो आहे का?"
+    expected_route: faq_agent
+    notes: Marathi catalog question
+  - id: R14-multi-intent
+    input: "Hi! Add spinach and also tell me when delivery is"
+    expected_route: order_agent
+    notes: primary = ordering; FAQ via order_agent's get_delivery_info
+  - id: R15-bare-greeting
+    input: "Hi"
+    expected_route: order_agent
+    notes: default greeting routes to order_agent (no dedicated welcome node)

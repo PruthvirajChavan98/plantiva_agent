@@ -1,0 +1,108 @@
+# Plantiva local development stack — four services.
+# Production deployment is out of scope for Phase 1 (Phase 3 delivers
+# docker-compose.prod.yml with a reverse proxy + HTTPS + persistent volumes).
+#
+# Every image is pinned explicitly. WAHA is pinned by digest because the
+# community edition does not publish stable semver tags — see
+# https://hub.docker.com/r/devlikeapro/waha for the ARM64 tag strategy.
+
+services:
+  postgres:
+    image: postgres:16.6-bookworm
+    container_name: plantiva-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: plantiva
+      POSTGRES_PASSWORD: plantiva
+      POSTGRES_DB: plantiva
+      TZ: UTC
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/001-pgcrypto.sql:ro
+    # Dev port mapping (5434, not the default 5432) avoids conflict with
+    # other containers + native Postgres already on the host. Phase 3's
+    # docker-compose.prod.yml removes host port bindings for security.
+    ports:
+      - "5434:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U plantiva -d plantiva"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    networks:
+      - plantiva_net
+
+  redis-stack:
+    image: redis/redis-stack:7.4.0-v3
+    container_name: plantiva-redis
+    restart: unless-stopped
+    volumes:
+      - redis_data:/data
+    # Dev port mapping (6381, not the default 6379). Prod compose will not
+    # expose Redis.
+    ports:
+      - "6381:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli PING | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    networks:
+      - plantiva_net
+
+  # WAHA NOWEB engine, ARM64. Digest-pinned for reproducibility.
+  # Tag at pin time: devlikeapro/waha:noweb-arm-2026.4.2
+  waha:
+    image: devlikeapro/waha@sha256:890944358ed7883ff6887e6acb3cff65a6c9483bfcc71021718d032ee2a1a0b0
+    container_name: plantiva-waha
+    restart: unless-stopped
+    environment:
+      WHATSAPP_HOOK_URL: http://app:8000/webhook/whatsapp
+      WHATSAPP_HOOK_EVENTS: message
+      WHATSAPP_API_KEY: ${WAHA_API_KEY:-}
+      TZ: UTC
+    volumes:
+      - waha_data:/app/.sessions
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/sessions >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    networks:
+      - plantiva_net
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: plantiva-app
+    restart: unless-stopped
+    env_file:
+      - .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis-stack:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c 'import urllib.request,sys; sys.exit(0 if urllib.request.urlopen(\"http://localhost:8000/health\", timeout=2).status==200 else 1)' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    networks:
+      - plantiva_net
+
+volumes:
+  pg_data:
+  redis_data:
+  waha_data:
+
+networks:
+  plantiva_net:
+    driver: bridge

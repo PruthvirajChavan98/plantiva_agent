@@ -20,7 +20,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import BasketItem
+from app.db.models import BasketItem, Customer
 
 
 class BasketRepository:
@@ -72,3 +72,23 @@ class BasketRepository:
         stmt = delete(BasketItem).where(BasketItem.customer_id == customer_id)
         await self._session.execute(stmt)
         await self._session.flush()
+
+    async def list_customers_with_baskets(self) -> list[Customer]:
+        """Return every customer who has at least one non-empty basket row.
+
+        Used by the Phase 5 reminder job to target the 7 PM WhatsApp nudge.
+        Ordered by phone for deterministic test + log output; the DISTINCT
+        via subquery avoids duplicate Customer rows when a basket holds
+        multiple items. ``channel`` restriction is intentionally absent —
+        Phase 7's web-widget customers will reuse the same code path.
+        """
+        basket_customer_ids = (
+            select(BasketItem.customer_id).distinct().subquery()
+        )
+        stmt = (
+            select(Customer)
+            .join(basket_customer_ids, Customer.id == basket_customer_ids.c.customer_id)
+            .order_by(Customer.phone.asc())
+        )
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())

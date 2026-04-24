@@ -90,3 +90,42 @@ class TestBasketRepository:
         await repo.add_or_increment(customer.id, product.id, Decimal("1.0"))
         await repo.clear_for_customer(customer.id)
         assert await repo.list_for_customer(customer.id) == []
+
+
+class TestListCustomersWithBaskets:
+    async def test_includes_customer_with_basket_item(
+        self, session: AsyncSession, customer: Customer, product: Product,
+    ) -> None:
+        repo = BasketRepository(session)
+        await repo.add_or_increment(customer.id, product.id, Decimal("1.0"))
+        await session.commit()
+        listed = await repo.list_customers_with_baskets()
+        assert any(c.id == customer.id for c in listed)
+
+    async def test_skips_customer_without_basket(
+        self, session: AsyncSession, customer: Customer,
+    ) -> None:
+        repo = BasketRepository(session)
+        listed = await repo.list_customers_with_baskets()
+        # `customer` was created but no basket was added — must be absent.
+        assert not any(c.id == customer.id for c in listed)
+
+    async def test_deduplicates_customer_with_multiple_items(
+        self, session: AsyncSession, customer: Customer, product: Product,
+    ) -> None:
+        repo = BasketRepository(session)
+        second_product = Product(
+            id=f"PLB-{uuid4().hex[:6]}",
+            name="Second",
+            unit="bunch",
+            price=Decimal("22.00"),
+            in_stock=True,
+        )
+        session.add(second_product)
+        await session.flush()
+        await repo.add_or_increment(customer.id, product.id, Decimal("1"))
+        await repo.add_or_increment(customer.id, second_product.id, Decimal("1"))
+        await session.commit()
+        listed = await repo.list_customers_with_baskets()
+        same_customer = [c for c in listed if c.id == customer.id]
+        assert len(same_customer) == 1

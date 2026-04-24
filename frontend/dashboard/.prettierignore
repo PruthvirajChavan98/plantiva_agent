@@ -1,0 +1,7 @@
+dist
+node_modules
+pnpm-lock.yaml
+../../app/dashboard/static
+playwright-report
+test-results
+coverage

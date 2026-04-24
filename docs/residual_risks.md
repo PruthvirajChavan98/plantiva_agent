@@ -11,11 +11,13 @@ rather than letting risks decay into chat history.
 
 ## Groq free-tier TPM cap
 
-**Introduced:** Phase 2 (2026-04-20), restated in Phase 3.
-**Status:** `mitigated` — 2026-04-20.
-**Description:** Groq's free tier caps prompts at 8 000 tokens per minute per request. Order-agent ReAct prompts with 10 tool schemas inline at 8.6–9.3 K tokens; batch e2e eval fails 7/15 on free-tier. Single customer turns in production stay under the cap under normal load.
-**Mitigation in place:** `_classify_error_reply` in `app/api/routes/webhooks.py` catches `litellm.RateLimitError` and sends a short "One moment please" WhatsApp reply instead of crashing the background worker. Routing-only eval 15/15 (below TPM cap). Spec DoD item 5 ("≥10 correct routes") satisfied by routing-only.
-**Resolution path:** Upgrade to Groq Dev tier before any production load testing or Phase 3+ real-traffic burn-in. Alternatively, reduce per-agent tool set (out of scope — spec requires these tools).
+**Introduced:** Phase 2 (2026-04-20), restated Phase 3, restated Phase 4, transient-retry layer 2026-04-22.
+**Status:** `mitigated` — 2026-04-20, layered retry added 2026-04-22.
+**Description:** Groq's free tier caps prompts at 8 000 tokens per minute per request. Order-agent ReAct prompts with 10 tool schemas inline at 8.6–9.3 K tokens; batch e2e eval fails 7/15 on free-tier. Single customer turns in production stay under the cap under normal load. Phase 4 adds Whisper transcription which shares the same Groq token bucket — a burst of voice notes can now trip the same cap. **Confirmed in production 2026-04-21 18:23 IST**: a single customer turn ("what vegetables?") tripped the cap and surfaced the fallback copy — see entry below on the 2026-04-22 mitigation.
+**Mitigation in place:**
+- `_classify_error_reply` in `app/api/routes/webhooks.py` catches `litellm.RateLimitError` from the graph leg → "One moment please". Phase 4 `_process_inbound_voice` catches `TranscriptionError` (which wraps `RateLimitError` from the Whisper leg) → `_VOICE_FALLBACK_REPLY`. Neither path crashes the background worker. Routing-only eval 15/15 (below TPM cap).
+- **Transient retry (2026-04-22):** `ChatLiteLLM` in `app/agents/nodes/supervisor.py` and `app/agents/nodes/specialists.py` now passes `request_timeout=settings.llm_request_timeout_seconds` and `max_retries=settings.llm_max_retries` (defaults: 20 s, 3 attempts). `langchain-litellm` wraps `acompletion` in a tenacity `wait_exponential(min=4, max=10)` decorator over `{Timeout, APIError, APIConnectionError, RateLimitError}` (`.venv/.../langchain_litellm/chat_models/litellm.py:91–108`). A transient 429 is absorbed below LangGraph — the user message is constructed once per turn so retries never double-insert into the Redis checkpointer. The "One moment please" fallback now fires only when retries are exhausted, which is the contracted end-state pinned by `tests/api/test_webhooks_whatsapp.py::TestErrorFallbacks::test_rate_limit_sends_busy_reply` and the new `tests/agents/test_llm_resilience.py`.
+**Resolution path:** Upgrade to Groq Dev tier before any production load testing or Phase 3+ real-traffic burn-in — the 2026-04-22 retry layer reduces customer-visible fallback frequency, it does not eliminate the underlying TPM cap. Alternatively, reduce per-agent tool set (out of scope — spec requires these tools).
 
 ---
 
@@ -79,6 +81,244 @@ rather than letting risks decay into chat history.
 
 ---
 
+## WAHA media endpoint auth shape unverified
+
+**Introduced:** Phase 4 (2026-04-20).
+**Status:** `mitigated`.
+**Description:** `WAHAClient.download_media` uses the same `X-Api-Key` header as outbound sends (matches documented WAHA pattern). Community edition may tighten or rename auth on `/api/files/*` in a future build.
+**Mitigation in place:** The shared `httpx.AsyncClient` carries the header via init. `_normalize_media_url` rejects absolute URLs on foreign hosts to prevent SSRF if a webhook body is poisoned. `download_media` streams + caps at `MAX_AUDIO_BYTES = 25 MiB`.
+**Resolution path:** First production deploy operator confirms the auth header shape against the deployed WAHA edition; tighten if the documented `X-Api-Key` pattern no longer applies.
+
+---
+
+## WhatsApp voice mimetype drift
+
+**Introduced:** Phase 4 (2026-04-20).
+**Status:** `open`.
+**Description:** WAHA community edition historically emits `audio/ogg; codecs=opus` for voice notes. iOS/Android app version changes have shipped `audio/mp4` or `audio/m4a` (AAC) variants. Our code strips codec parameters and forwards the mimetype to Whisper, which accepts both — but we have no unit test against a real device file.
+**Mitigation in place:** `_process_inbound_voice` prefers the `Content-Type` header returned by `download_media` over the webhook-declared mimetype, falls back to `"audio/ogg"` when the download returns `application/octet-stream`. Whisper accepts all common audio formats per Groq docs.
+**Resolution path:** Live smoke with an actual paired phone (iOS + Android) recording short voice notes; log the detected language + latency; tighten the fallback mimetype if drift observed.
+
+---
+
+## Transcription cost accounting only in logs
+
+**Introduced:** Phase 4 (2026-04-20).
+**Status:** `open`.
+**Description:** `transcription.completed` log events carry `billed_seconds` per call (Groq bills in 10-second increments with a 10 s floor). No aggregation, no daily rollup, no alerting.
+**Mitigation in place:** Structured log fields (`language`, `actual_seconds`, `billed_seconds`, `latency_ms`, `transcript_chars`) make it grep-friendly for post-hoc analysis.
+**Resolution path:** Phase 5+ ops dashboard (`/internal/*` or staff dashboard) aggregates billed_seconds across the window for rough cost visibility.
+
+---
+
+## Scheduler bound to a single process
+
+**Introduced:** Phase 5 (2026-04-20).
+**Status:** `open`.
+**Description:** `AsyncIOScheduler` is instantiated inside the FastAPI lifespan — one scheduler per process. Horizontal scaling (multiple `app` replicas) would fire every cron once per replica. The `RedisDedupStore` gate catches the per-customer double-send, but the repository round-trips and log volume double unnecessarily.
+**Mitigation in place:** Redis SET-NX on `notify:{kind}:{phone}:{ist_date}` collapses the actual WAHA send to one. `coalesce=True` + `max_instances=1` keep a single replica's behaviour tight.
+**Resolution path:** When scaling beyond one `app` container, wrap `run_*_job` bodies in a Redis lock keyed by `scheduler:{job_id}:{ist_date}`. Optional today (single-replica prod is fine).
+
+---
+
+## Missed-cron recovery is operator-driven
+
+**Introduced:** Phase 5 (2026-04-20).
+**Status:** `mitigated`.
+**Description:** `misfire_grace_time=300` skips jobs that miss their fire window by >5 minutes (by design — a 07:00 confirm fired at 13:00 would be confusing). An outage longer than 5 minutes during the 19:00 IST reminder window silently loses that day's nudges.
+**Mitigation in place:** `/internal/notify/reminder` and `/internal/notify/confirm` routes accept operator re-fire. `confirm` accepts `delivery_date` in the body to re-fire for a specific day.
+**Resolution path:** Operator runbook (Phase 8 staff dashboard will surface a "retry today's missed notifications" button). For now it's a `curl`.
+
+---
+
+## APScheduler 4.x migration deferred
+
+**Introduced:** Phase 5 (2026-04-20).
+**Status:** `open`.
+**Description:** APScheduler 4.x is in beta as of 2026-04-20 with a redesigned API. We pinned 3.11.2 because it's stable and emits zero deprecation warnings under `-W error::DeprecationWarning`. A future breaking change in 4.x or a security advisory in 3.x would force migration.
+**Mitigation in place:** The scheduler surface is narrow — one module (`app/services/scheduler.py`), four cron jobs. Migration is a contained refactor.
+**Resolution path:** Revisit when APScheduler 4.x exits beta or a CVE lands on 3.x.
+
+---
+
+## Reengagement + CRM recompute are stubs
+
+**Introduced:** Phase 5 (2026-04-20).
+**Status:** `resolved` — 2026-04-21 (Phase 6).
+**Description:** `/internal/notify/reengagement` and `/internal/crm/recompute` returned `{status: "stub", phase: 6}`. The scheduler fired their counterparts at 10:00 IST and 02:00 IST but only logged `scheduler.reengagement.stub` / `scheduler.crm.stub`.
+**Resolution:** Phase 6 replaced both bodies with real implementations. `run_crm_recompute` in `app/services/crm.py` writes all 7 CRM denormals with idempotent semantics. `run_reengagement_job` in `app/services/reengagement.py` targets `crm_status='at_risk'` with 30-day Redis dedup. Scheduler wrapper names changed (`_wrap_crm_stub` → `_wrap_crm_recompute`, `_wrap_reengagement_stub` → `_wrap_reengagement`); job IDs preserved.
+
+---
+
+## CRM recompute single-transaction scan
+
+**Introduced:** Phase 6 (2026-04-21).
+**Status:** `open`.
+**Description:** `run_crm_recompute` aggregates every customer's orders in one session + writes every customer row in the same session + one commit. Measured 803 ms for 295 customers (~3 ms/customer). At >10k customers the single transaction holds write locks on `customers` for seconds at a time.
+**Mitigation in place:** Job runs at 02:00 IST — quiet period. `customer_phone` reads in webhook/API paths don't contend with the recompute's `customers.crm_*` writes because those columns aren't on hot-path SELECTs.
+**Resolution path:** Chunked iteration — commit every N customers (N=500 or so). Needs careful handling of `crm_recomputed_at` consistency (pick one `started_at` timestamp across chunks). Defer until customer count crosses ~5k.
+
+---
+
+## Reengagement template uses product ID, not product name
+
+**Introduced:** Phase 6 (2026-04-21).
+**Status:** `mitigated`.
+**Description:** The reengagement template says e.g. "Your `PSPINACH-01` is fresh today" — uses `preferred_products[0]` as a raw string. Spec §711 calls for "preferred product" without specifying label vs ID. Customer-facing legibility is weak when the ID isn't a friendly name.
+**Mitigation in place:** `_pick_favourite` falls back to `"favourites"` when the list is empty; zero crash risk. Product IDs in seed data are descriptive (e.g., `PSPINACH-01`).
+**Resolution path:** Phase 8 staff dashboard can expose a template preview; a one-line `Product` lookup inside `run_reengagement_job` would add a per-at-risk-customer DB round-trip (cheap at current scale). Not worth it until real customer feedback indicates the IDs are confusing.
+
+---
+
+## Reengagement dedup is Redis-backed
+
+**Introduced:** Phase 6 (2026-04-21).
+**Status:** `open`.
+**Description:** `reengage:{phone}` key with 30-day TTL lives in the same Redis as the LangGraph checkpointer. A Redis data loss (AOF corruption, volume wipe, major version migration) would reset the 30-day window and let an already-messaged customer receive a second reengagement message.
+**Mitigation in place:** Redis AOF persistence enabled in the pinned `redis/redis-stack:7.4.0-v3` image. Docker volume (`redis_data`) is named + persistent across compose restarts.
+**Resolution path:** Add a `customers.last_reengagement_at` column (schema migration) and gate the send on `now - last_reengagement_at > 30 d` as a second check alongside the Redis dedup. Deferred until Phase 8 (migration batch) or earlier if we observe real data loss.
+
+---
+
+## `crm_recomputed_at = NULL` for zero-order customers
+
+**Introduced:** Phase 6 (2026-04-21).
+**Status:** `mitigated`.
+**Description:** The recompute job only scans customers with at least one order. Customers who have registered (e.g., via a web-widget signup in Phase 7) but haven't ordered keep the server-default `crm_status='new'` and `crm_recomputed_at=NULL`. Operator dashboards reading `crm_recomputed_at` as "last refresh" see a confusing null.
+**Mitigation in place:** DTO exposes `is_returning=False` + `status="new"` for these — consumer-correct. The confusion is ops-only.
+**Resolution path:** Phase 8 staff dashboard can show "never ordered" explicitly rather than "last refreshed: never."
+
+---
+
+## Phase 7 widget "demo-grade" frontend gaps
+
+**Introduced:** Phase 7 (2026-04-20).
+**Status:** `resolved` — 2026-04-21 (Phase 7.5).
+**Description:** Phase 7 shipped a 573-LOC vanilla-JS widget that was functional but failed the production-grade bar — no frontend tests, no a11y audit, naïve reconnect, no observability, no message state, no reconnect UX, no SRI, permissive `frame-ancestors *`, weak session identity, no browser-compat matrix, untested mobile, no theming, no minified bundle budget, agent output rendered via `textContent` only.
+**Resolution:** Phase 7.5 rewrote the widget to React 19 + TypeScript 5.9 + Vite 8 + Tailwind v4 + shadcn primitives. 54 Vitest unit/component tests + 3 Playwright E2E (happy path + axe-core a11y). Full-jitter exponential backoff with max-retries and `onGiveUp`. Tailwind v4 `@theme` tokens for rebranding. 73 KB gzipped bundle under the 80 KB budget. React auto-escaping closes the XSS angle. CSP tightened to `frame-ancestors 'self'` + `script-src 'self'` + `X-Content-Type-Options: nosniff` + `Referrer-Policy: strict-origin-when-cross-origin`. See `docs/phase7_5_dod.md` for the 14-item closure table.
+
+---
+
+## SRI hashes not emitted by Vite build
+
+**Introduced:** Phase 7.5 (2026-04-21).
+**Status:** `open`.
+**Description:** Vite 8 emits content-hashed filenames but does not produce a Subresource Integrity manifest. A CDN compromise could substitute a poisoned `plantiva-<hash>.js` without triggering browser integrity checks on third-party embeds.
+**Mitigation in place:** Content-hashed filenames invalidate on content change; origin is served directly from FastAPI (same origin the HTTP surface authenticates). CSP `script-src 'self'` prevents cross-origin script injection into the widget page itself.
+**Resolution path:** Phase 7.6 hardening — generate an SRI manifest via a Vite plugin and inject `integrity=` into the `<script>` tag shown in the embed snippet.
+
+---
+
+## WebKit E2E not running in CI
+
+**Introduced:** Phase 7.5 (2026-04-21).
+**Status:** `open`.
+**Description:** `playwright.config.ts` defines only the chromium project. Safari behavior (MediaRecorder MIME fallback, localStorage quota, event timing) is unverified in automated CI.
+**Mitigation in place:** `MIC_SUPPORTED` feature-detects at runtime. `persistSession` catches localStorage exceptions and falls back to sessionStorage. axe-core covers WCAG across any modern engine.
+**Resolution path:** Enable the webkit Playwright project after `pnpm exec playwright install --with-deps webkit`. Operator runs manual mobile Safari smoke on a real device before public launch.
+
+---
+
+## Client-side widget error telemetry not built
+
+**Introduced:** Phase 7.5 (2026-04-21).
+**Status:** `open`.
+**Description:** Widget errors (WS drops, audio upload failures, graph exceptions) surface to the user in-panel but are NOT POSTed to the backend for aggregation. Operators must tail server logs to spot customer-side issues.
+**Mitigation in place:** ConnectionStatus component exposes `reconnecting` / `gave_up` states. Server-side `widget.ws.graph_error` logs catch backend failures.
+**Resolution path:** Phase 8 ops dashboard — add `POST /widget/telemetry` rate-limited by the same Redis bucket.
+
+---
+
+## Widget i18n seam not wired
+
+**Introduced:** Phase 7.5 (2026-04-21).
+**Status:** `open`.
+**Description:** Widget UI chrome is English-only (~15 strings). Pune's Marathi/Hindi customer mix sees agent replies in their language but UI labels in English.
+**Mitigation in place:** Agent replies (the customer-facing content) are multilingual via Groq.
+**Resolution path:** Phase 8+ resource-bundle pass (react-intl or hand-rolled `useTranslation`) keyed off `navigator.language`.
+
+---
+
+## Widget agent messages render plain text only
+
+**Introduced:** Phase 7.5 (2026-04-21).
+**Status:** `mitigated`.
+**Description:** Agent `reply` frames render via JSX text nodes — safe from XSS but no markdown, no clickable links. When the agent returns a URL (e.g., Razorpay payment link), it shows as literal text.
+**Mitigation in place:** JSX escapes content — no injection surface. Customers on WhatsApp see the same plain-text rendering; consistent UX across channels.
+**Resolution path:** Add `react-markdown` + `rehype-sanitize` (strict allow-list) when a product need for rich rendering surfaces.
+
+---
+
+## Widget mobile smoke is operator-runbook only
+
+**Introduced:** Phase 7.5 (2026-04-21).
+**Status:** `mitigated`.
+**Description:** No automated real-device coverage. MediaRecorder codec fallback (Safari emits `audio/mp4`, Chrome emits `audio/webm`) is feature-detected but not tested against an actual iOS device.
+**Mitigation in place:** MIME fallback ladder in `use-voice-recorder.ts`. Whisper accepts both codecs per Groq docs.
+**Resolution path:** Deploy runbook — operator records a voice note on iOS + Android before marking the rollout green.
+
+---
+
+## Widget origin allow-list is operator-supplied
+
+**Introduced:** Phase 7 (2026-04-21).
+**Status:** `mitigated` (fail-closed).
+**Description:** `/widget/ws` rejects every cross-origin WebSocket handshake when `WIDGET_ALLOWED_ORIGINS` is empty. Same-origin requests (widget loaded from Plantiva's own host) always pass. If an operator forgets to populate the env var before rollout, third-party embeds silently break.
+**Mitigation in place:** Fail-closed by default — wrong direction of failure is silence, not breach. `.env.prod.example` documents with explicit "populate before public rollout" comment. CSP header scoped to `/widget/*` adds defense in depth.
+**Resolution path:** Deploy checklist item. No code fix — config discipline.
+
+---
+
+## Widget per-IP rate limit deferred
+
+**Introduced:** Phase 7 (2026-04-21).
+**Status:** `open`.
+**Description:** `app/services/widget_rate_limit.py` buckets per session UUID. A bot farm cycling UUIDs would bypass the limit and burn Groq tokens. Audio uploads cost 5× chat turns (`COST_AUDIO=5`) so the financial amplifier is contained, but unauth abuse is still possible.
+**Mitigation in place:** Aggressive per-session cap (30/min default) + audio multiplier + `X-Widget-Session` header required for `/widget/audio`. Caddy could add per-IP `rate_limit` directive.
+**Resolution path:** Add Caddy-level `rate_limit` on `/widget/*` once we observe real traffic patterns. Consider `hcaptcha` on first WS handshake in a Phase 7.5.
+
+---
+
+## Widget identify-migration does not copy history
+
+**Introduced:** Phase 7 (2026-04-21).
+**Status:** `mitigated`.
+**Description:** When a customer identifies mid-conversation, the server rebinds `thread_id` from `web:<uuid>` to `+phone`. The LangGraph checkpointer holds independent histories under each key; the anonymous history is abandoned rather than merged. Customer sees a "restart" feel — the agent re-greets on the new thread.
+**Mitigation in place:** Documented in `app/api/routes/widget.py::_handle_identify`. `ack` frame carries `detail="thread_migrated"` so the JS could show a toast if we want.
+**Resolution path:** Optional — on identify, persist the last N user messages from the `web:<uuid>` thread and replay them on the new thread. Not worth the complexity at current scale.
+
+---
+
+## Unified thread_id across WhatsApp + web is intentional
+
+**Introduced:** Phase 7 (2026-04-21).
+**Status:** `open` (design decision — not a bug).
+**Description:** Same phone used on both channels sees one merged history because `thread_id == phone`. This is by design: a customer who orders on WhatsApp and then follows up on the web widget should see the agent remember their basket. Downside: if Plantiva ever splits product lines across channels or wants channel-specific personalities, the scheme must change.
+**Mitigation in place:** None — this is the product decision.
+**Resolution path:** If per-channel isolation becomes a requirement, change `thread_id` to `whatsapp:<phone>` / `web:<phone>` and migrate existing Redis checkpoints. Documented as a binding constraint for Phase 10+.
+
+---
+
+## Widget CSP `connect-src` is permissive
+
+**Introduced:** Phase 7 (2026-04-21).
+**Status:** `mitigated`.
+**Description:** CSP allows `connect-src 'self' ws: wss: http: https:` because the widget may be embedded on origin X but connect back to canonical `plantiva.example.com` WS. A tighter CSP that enumerates exact hosts requires per-request injection.
+**Mitigation in place:** Origin check at the WS handshake layer (`widget.py::_origin_allowed`) is the real security gate. CSP is defense in depth.
+**Resolution path:** Per-origin CSP header rendered at widget-serve time (read from `WIDGET_ALLOWED_ORIGINS`) — a Phase 7.5 hardening pass.
+
+---
+
+## `python-multipart` supply-chain watch
+
+**Introduced:** Phase 7 (2026-04-21).
+**Status:** `mitigated`.
+**Description:** `python-multipart>=0.0.20,<0.1` added for `/widget/audio` multipart parsing. Package is now FastAPI-team-maintained; prior maintainer-transition caused a 2023 incident. Version pinned below 1.0 to avoid a major-version surprise.
+**Mitigation in place:** `pip-audit` in CI catches known CVEs. Lockfile (`uv.lock`) committed.
+**Resolution path:** When `python-multipart` ships 1.0, re-run dep gate and bump the upper bound.
+
+---
+
 ## No rate limiting at the webhook layer
 
 **Introduced:** Phase 3 (2026-04-20).
@@ -86,3 +326,53 @@ rather than letting risks decay into chat history.
 **Description:** Webhooks rely solely on HMAC + Redis dedup to gate writes. A flood of valid-signature requests (WAHA retry storm, Razorpay webhook replay on an outage) would not be throttled at the edge.
 **Mitigation in place:** Dedup TTL 7 days means replays of the same event id are dropped. Background-task errors are logged via `structlog.exception` so operator can see bursts.
 **Resolution path:** Phase 5+ hardening. Add token-bucket guard at Caddy level (`rate_limit` directive) or FastAPI-level dep (`slowapi`).
+
+---
+
+## HTTP Basic staff auth has no server-side logout
+
+**Introduced:** Phase 8 (2026-04-21).
+**Status:** `mitigated`.
+**Description:** Spec §775 mandates HTTP Basic Auth at MVP. Browsers cache Basic credentials for the origin until the tab closes, so the dashboard's "Sign out" button can only clear our `sessionStorage` flag — the browser still remembers the creds until it forgets them. Until session-based auth lands, a shared laptop is a liability.
+**Mitigation in place:** Creds stored in `sessionStorage` only (not `localStorage`) so closing the tab clears the app-level signal. Hand-off runbook: close the browser tab before handing the laptop over.
+**Resolution path:** Phase 8b or later — server-issued signed session cookie with explicit logout endpoint. Reuse `bcrypt` + `starlette.middleware.sessions`.
+
+---
+
+## On-demand staff actions have no rate limit
+
+**Introduced:** Phase 8 (2026-04-21).
+**Status:** `open`.
+**Description:** `POST /staff/actions/crm-recompute` and `/staff/actions/reengagement` call the Phase 5/6 scheduler wrappers directly. A mashed button fires concurrent jobs. APScheduler `max_instances=1` protects the nightly cron; on-demand has no such guard.
+**Mitigation in place:** Button disabled while mutation is pending (`mutation.isPending`). Staff is a trusted audience per spec §789.
+**Resolution path:** Wrap both actions in an in-process lock (`asyncio.Lock` on `app.state`) so concurrent triggers queue rather than parallelise.
+
+---
+
+## Dashboard Playwright E2E not in CI
+
+**Introduced:** Phase 8 (2026-04-21).
+**Status:** `open`.
+**Description:** `frontend/dashboard/e2e/{login,customers,a11y}.spec.ts` commit + run locally against `E2E_BASE_URL` but no CI matrix runs them yet. The widget has the same gap; no regression on that front.
+**Mitigation in place:** 26 vitest tests cover component + data-layer contracts. Backend contract has 37 new pytest tests.
+**Resolution path:** GitHub Actions workflow that boots `docker compose up -d app` then runs `pnpm test:e2e` in both frontend workspaces.
+
+---
+
+## Dashboard browser compat tested on Chromium only
+
+**Introduced:** Phase 8 (2026-04-21).
+**Status:** `open`.
+**Description:** Playwright config runs only `chromium`. Radix Select + React 19 both support WebKit + Gecko, but the combined bundle hasn't had a real smoke.
+**Mitigation in place:** Manual runbook smoke at deploy time.
+**Resolution path:** Add `webkit` project (mirror of widget approach) — done when E2E lands in CI.
+
+---
+
+## Dashboard SPA requires JavaScript
+
+**Introduced:** Phase 8 (2026-04-21).
+**Status:** `open` (accepted).
+**Description:** No SSR / no-JS fallback for `/staff/`. Staff laptops always have JS.
+**Mitigation in place:** `<meta name="robots" content="noindex, nofollow">` on `index.html`; dashboard is never crawled.
+**Resolution path:** N/A — accepted by design.

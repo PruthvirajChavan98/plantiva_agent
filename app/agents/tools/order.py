@@ -86,17 +86,49 @@ async def check_order_cutoff(config: RunnableConfig) -> dict[str, Any]:
 
 
 @tool
-async def place_order(config: RunnableConfig) -> dict[str, Any]:
+async def place_order(
+    delivery_address: str,
+    config: RunnableConfig,
+    is_gift_order: bool = False,
+    recipient_name: str | None = None,
+    recipient_phone: str | None = None,
+) -> dict[str, Any]:
     """Place an order from the customer's current basket.
 
+    Args:
+        delivery_address: Within-Pune delivery address (freeform, e.g.
+            "Flat 302, Siddhivinayak Heights, Baner, Pune 411045", or a
+            location-pin text block starting with "[shared location
+            pin]"). Required — never call this tool until the customer
+            has confirmed an address for this order.
+        is_gift_order: Set True when the customer told you this order
+            is for someone else. When True, `recipient_name` is required.
+            Server skips updating the ordering customer's saved address
+            in this case.
+        recipient_name: The recipient's name — only when is_gift_order=True.
+        recipient_phone: Optional recipient phone number (any format).
+
     Server handler (`POST /api/v1/orders`) performs the basket-clear +
-    order-create atomically in a single session. Returns the new order
-    id (``PLT-xxxxx``), total, and delivery_date.
+    order-create atomically in a single session. For self-orders the
+    customer's saved `delivery_address` is updated for future prefill;
+    for gift orders it is NOT updated. Returns the new order id
+    (``PLT-xxxxx``), total, delivery_date, delivery_location, and the
+    three gift fields echoed verbatim.
     """
     ctx = extract_context(config)
+    body: dict[str, Any] = {
+        "phone": ctx.customer_phone,
+        "channel": ctx.channel,
+        "delivery_address": delivery_address,
+        "is_gift_order": is_gift_order,
+    }
+    if recipient_name is not None:
+        body["recipient_name"] = recipient_name
+    if recipient_phone is not None:
+        body["recipient_phone"] = recipient_phone
     response = await ctx.http_client.post(
         "/api/v1/orders",
-        json={"phone": ctx.customer_phone, "channel": ctx.channel},
+        json=body,
         headers=auth_headers(ctx),
     )
     return envelope_from(response)

@@ -20,6 +20,7 @@ from redis.asyncio import from_url as redis_from_url
 
 from app.main import app as _app
 from app.services.dedup import RedisDedupStore
+from app.services.transcription import TranscriptionResult
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -63,6 +64,9 @@ async def app_under_test(
     class _StubWAHA:
         def __init__(self) -> None:
             self.sent: list[tuple[str, str]] = []
+            # (url, returned_bytes, returned_mimetype) — overridable per test
+            # by mutating .next_media. Defaults to a small valid OGG payload.
+            self.next_media: tuple[bytes, str] = (b"fake-audio", "audio/ogg")
 
         async def send_text(self, chat_id: str, text: str) -> None:
             self.sent.append((chat_id, text))
@@ -72,10 +76,39 @@ async def app_under_test(
         ) -> None:
             self.sent.append((chat_id, f"{title}|{url}"))
 
+        async def download_media(self, url: str) -> tuple[bytes, str]:
+            _ = url
+            return self.next_media
+
         async def aclose(self) -> None:
             pass
 
     _app.state.waha_client = _StubWAHA()
+
+    # Phase 4: default stub transcriber. Individual tests can monkeypatch
+    # `_app.state.transcriber` to return different results (or raise).
+    class _StubTranscriber:
+        def __init__(self) -> None:
+            self.default_result = TranscriptionResult(
+                text="hello transcribed",
+                language="en",
+                actual_seconds=2.0,
+                billed_seconds=10.0,
+                latency_ms=10,
+            )
+
+        async def transcribe(
+            self,
+            audio_bytes: bytes,
+            mimetype: str,
+            *,
+            language_hint: str | None = None,
+            filename: str = "audio.ogg",
+        ) -> TranscriptionResult:
+            _ = audio_bytes, mimetype, language_hint, filename
+            return self.default_result
+
+    _app.state.transcriber = _StubTranscriber()
 
     try:
         yield _app

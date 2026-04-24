@@ -32,6 +32,16 @@ dependencies = [
     # via langchain; declaring direct so supply-chain floor is honoured.
     "jinja2>=3.1.6,<4.0",
     "pyyaml>=6.0.3,<7.0",
+    # Multipart form parsing for Phase 7 widget voice upload. FastAPI
+    # emits a RuntimeError at first multipart request if this isn't
+    # installed. Pinned to the maintained-by-FastAPI-team line.
+    "python-multipart>=0.0.20,<0.1",
+    # Phase 8 staff dashboard HTTP Basic auth + Phase 9 MCP bearer tokens.
+    # 5.0.0 (2025-09-25) is the current PyCA release — Rust-backed, ships
+    # `py.typed`, supports free-threaded CPython 3.13/3.14. 5.x raises
+    # ValueError on passwords >72 bytes (prev: silent truncation); staff
+    # passwords are short enough so the stricter behaviour is welcome.
+    "bcrypt>=5.0,<6.0",
 ]
 
 [dependency-groups]
@@ -89,7 +99,12 @@ no_implicit_optional = true
 strict_equality = true
 
 [[tool.mypy.overrides]]
-module = ["asyncpg.*", "langgraph.*", "langgraph_checkpoint_redis.*"]
+module = [
+    "asyncpg.*",
+    "langgraph.*",
+    "langgraph_checkpoint_redis.*",
+    "apscheduler.*",  # no PEP 561 stubs shipped; introduced in Phase 5
+]
 ignore_missing_imports = true
 
 
@@ -123,6 +138,7 @@ select = [
 "seed.py" = ["T20"]
 # Eval harness prints a human-readable report to stdout (its whole purpose).
 "scripts/eval_supervisor.py" = ["T20"]
+"scripts/eval_order_flow.py" = ["T20"]
 "scripts/check_tool_http_calls.py" = ["T20"]
 "migrations/**/*.py" = ["E501", "I001"]
 # Prompt loader is a tiny module; prompts themselves live in YAML/Jinja

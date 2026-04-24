@@ -78,12 +78,26 @@ async def place_order(
                 ),
             )
         delivery_date, _cutoff_active = compute_delivery_date()
+        # Pydantic strip_whitespace is applied already; keep a local
+        # reference to make the write order obvious.
+        delivery_location = payload.delivery_address
         order = await OrderRepository(session).create(
             customer_id=customer.id,
             items=order_items,
             total=total,
             delivery_date=delivery_date,
+            delivery_location=delivery_location,
+            is_gift_order=payload.is_gift_order,
+            recipient_name=payload.recipient_name,
+            recipient_phone=payload.recipient_phone,
         )
+        # Save the address only when it's the CUSTOMER's own address —
+        # gift-order addresses are for the recipient, not a default for
+        # the customer's future self-orders. Plan Addendum 5 G2.
+        if not payload.is_gift_order:
+            await CustomerRepository(session).update_delivery_address(
+                phone=payload.phone, address=delivery_location,
+            )
         await basket_repo.clear_for_customer(customer.id)
         await session.commit()
     return OkEnvelope(
@@ -92,6 +106,10 @@ async def place_order(
             total=f"{total:.2f}",
             delivery_date=delivery_date.isoformat(),
             item_count=len(order_items),
+            delivery_location=delivery_location,
+            is_gift_order=payload.is_gift_order,
+            recipient_name=payload.recipient_name,
+            recipient_phone=payload.recipient_phone,
         ),
     )
 

@@ -1,0 +1,34 @@
+@import "tailwindcss";
+
+/* Design tokens — Tailwind v4 @theme. Every color used by the
+ * dashboard resolves through a token so we can theme later without
+ * touching components. Dashboard palette is neutral + green accent
+ * (Plantiva brand) with a muted palette for status pills. */
+@theme {
+  --color-plantiva-primary: oklch(43% 0.15 155);
+  --color-plantiva-primary-hover: oklch(36% 0.15 155);
+  --color-plantiva-surface: oklch(99% 0 0);
+  --color-plantiva-surface-muted: oklch(97% 0.005 150);
+  --color-plantiva-border: oklch(90% 0 0);
+  --color-plantiva-border-strong: oklch(82% 0 0);
+  --color-plantiva-ink: oklch(22% 0.02 150);
+  --color-plantiva-ink-muted: oklch(46% 0.02 150);
+  --color-plantiva-accent-soft: oklch(94% 0.06 155);
+  --color-plantiva-danger: oklch(50% 0.2 25);
+  --color-plantiva-danger-bg: oklch(96% 0.04 25);
+  --color-plantiva-warning: oklch(60% 0.17 70);
+  --color-plantiva-warning-bg: oklch(96% 0.07 80);
+
+  --radius-panel: 0.75rem;
+  --radius-pill: 9999px;
+
+  --shadow-panel: 0 6px 24px oklch(0% 0 0 / 0.08);
+}
+
+body {
+  font-family:
+    system-ui,
+    -apple-system,
+    "Segoe UI",
+    sans-serif;
+}

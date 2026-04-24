@@ -16,7 +16,8 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-_IST = ZoneInfo("Asia/Kolkata")
+IST = ZoneInfo("Asia/Kolkata")
+_IST = IST  # kept for internal callers; the public export is IST
 _CUTOFF_HOUR_IST = 20
 
 
@@ -34,3 +35,15 @@ def compute_delivery_date(now_utc: datetime | None = None) -> tuple[date, bool]:
     if delivery.weekday() == 6:  # Sunday
         delivery = delivery + timedelta(days=1)
     return delivery, cutoff_active
+
+
+def today_ist(now_utc: datetime | None = None) -> date:
+    """Return today's date in Asia/Kolkata.
+
+    Used by notification jobs to stamp dedup keys with the IST date so
+    a 19:00 reminder and a 07:00 confirm run on the same calendar day
+    (in IST) land on distinct keys even though their UTC dates differ.
+    ``now_utc`` lets tests pin a deterministic reference point.
+    """
+    reference = now_utc or datetime.now(tz=UTC)
+    return reference.astimezone(_IST).date()

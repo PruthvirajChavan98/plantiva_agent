@@ -83,6 +83,27 @@ Note: `/health` reports `"waha": "unhealthy"` because the dev compose omits the 
 5. **Caddy hostname + email placeholders.** `plantiva.example.com` and `ops@plantiva.example.com` must be replaced before TLS provisioning — ACME will fail otherwise.
 6. **No rate limiting at the webhook layer.** Phase 3 relies on HMAC + dedup to prevent floods. Phase 5+ may add a token-bucket guard if WAHA / Razorpay retry storms become an issue.
 
+## Pre-deploy checks
+
+Run before every redeploy that touches agent prompts, the graph topology, tool wiring, or
+the LLM/model configuration. Both gates exit non-zero on failure and paste a readable
+report on stdout.
+
+```bash
+# 1. Phase 2 capability spike — basic completion + tool call + structured output
+uv run python -W error::DeprecationWarning scripts/llm_spike.py
+
+# 2. Order-flow golden-conversation eval (added 2026-04-23, Addendum 3)
+uv run python -W error::DeprecationWarning scripts/eval_order_flow.py \
+  --fixtures=fixtures/order_flow_golden.yaml --pace-seconds=2
+```
+
+Scenarios guard: confirmation gate, no cash-on-delivery / no address hallucination,
+`place_order` + `generate_payment_link` in the same post-consent turn, no proactive
+catalog dump on greetings, WhatsApp-format output (no markdown pipe tables). See the
+plan at `/home/pruthvi/.claude/plans/a-permanent-solution-pure-candy.md` under
+"Addendum 3 — Golden-conversation eval" for the rule → scenario mapping.
+
 ## Supersessions activated
 
 - `hey_plantiva.md` line 559 — "return `200` immediately" → implemented via `FastAPI.BackgroundTasks`.

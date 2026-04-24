@@ -148,7 +148,7 @@ class TestEventRouting:
         app_under_test: FastAPI,
         paid_order: tuple[Customer, Order],
     ) -> None:
-        _, order = paid_order
+        customer, order = paid_order
         event_id = f"evt_{uuid.uuid4()}"
         body = _razorpay_event(
             event_id=event_id,
@@ -168,9 +168,15 @@ class TestEventRouting:
         )
         assert second.status_code == 200
         # The payment should still be completed only once — customer sees
-        # exactly one confirmation even on Razorpay retries.
+        # exactly one confirmation even on Razorpay retries. Filter to
+        # this customer's chat id because `app_under_test.state.waha_client.sent`
+        # accumulates across session-scoped fixture tests.
+        expected_digits = "".join(c for c in customer.phone if c.isdigit())
+        expected_chat = f"{expected_digits}@c.us"
         sent = app_under_test.state.waha_client.sent
-        confirmation_count = sum(1 for chat_id, _ in sent if chat_id.endswith("@c.us"))
+        confirmation_count = sum(
+            1 for chat_id, _ in sent if chat_id == expected_chat
+        )
         assert confirmation_count == 1
 
 

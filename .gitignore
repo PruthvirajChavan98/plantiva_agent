@@ -57,3 +57,16 @@ logs/
 
 # Docker
 docker-compose.override.yml
+
+# Skills CLI (npx skills) — content is regenerable via
+#   npx skills experimental_install
+# Commit `skills-lock.json` (pinned versions) but not the actual
+# skill content under .agents/skills/ or the symlink fan-out at ./skills/.
+.agents/
+/skills/
+
+# Claude Code project-local state (settings.local.json, skills cache,
+# plan files). Per-developer machine config, never shared.
+.claude/
+
+node_modules/

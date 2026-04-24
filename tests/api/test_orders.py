@@ -58,7 +58,11 @@ class TestPlaceOrder:
     ) -> None:
         response = await api_client.post(
             "/api/v1/orders",
-            json={"phone": customer.phone, "channel": "whatsapp"},
+            json={
+                "phone": customer.phone,
+                "channel": "whatsapp",
+                "delivery_address": "Flat 302, Siddhivinayak Heights, Baner, Pune 411045",
+            },
         )
         assert response.status_code == 200
         assert response.json() == {"ok": False, "error": "Your basket is empty"}
@@ -66,9 +70,135 @@ class TestPlaceOrder:
     async def test_unknown_customer_rejected(self, api_client: httpx.AsyncClient) -> None:
         response = await api_client.post(
             "/api/v1/orders",
-            json={"phone": f"+91{uuid4().hex[:10]}", "channel": "whatsapp"},
+            json={
+                "phone": f"+91{uuid4().hex[:10]}",
+                "channel": "whatsapp",
+                "delivery_address": "Flat 302, Baner, Pune",
+            },
         )
         assert response.json() == {"ok": False, "error": "Customer not found"}
+
+    async def test_missing_delivery_address_rejected(
+        self, api_client: httpx.AsyncClient, customer: Customer,
+    ) -> None:
+        """Pydantic validation blocks placement with no delivery address."""
+        response = await api_client.post(
+            "/api/v1/orders",
+            json={"phone": customer.phone, "channel": "whatsapp"},
+        )
+        assert response.status_code == 422
+
+    async def test_blank_delivery_address_rejected(
+        self, api_client: httpx.AsyncClient, customer: Customer,
+    ) -> None:
+        """Whitespace-only address fails min_length=1 after strip."""
+        response = await api_client.post(
+            "/api/v1/orders",
+            json={
+                "phone": customer.phone,
+                "channel": "whatsapp",
+                "delivery_address": "   ",
+            },
+        )
+        assert response.status_code == 422
+
+    async def test_address_persists_to_order_and_customer(
+        self,
+        session: AsyncSession,
+        api_client: httpx.AsyncClient,
+        customer: Customer,
+        product: Product,
+    ) -> None:
+        """Successful placement writes orders.delivery_location AND
+        customers.delivery_address in the same transaction.
+        """
+        await BasketRepository(session).add_or_increment(
+            customer.id, product.id, Decimal("1"),
+        )
+        await session.commit()
+
+        address = "2-A Oakwood Society, Viman Nagar, Pune 411014"
+        response = await api_client.post(
+            "/api/v1/orders",
+            json={
+                "phone": customer.phone,
+                "channel": "whatsapp",
+                "delivery_address": address,
+            },
+        )
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert data["delivery_location"] == address
+        assert data["is_gift_order"] is False
+        assert data["recipient_name"] is None
+        assert data["recipient_phone"] is None
+
+        await session.refresh(customer)
+        assert customer.delivery_address == address
+
+    async def test_gift_order_persists_recipient_and_skips_saved_address(
+        self,
+        session: AsyncSession,
+        api_client: httpx.AsyncClient,
+        customer: Customer,
+        product: Product,
+    ) -> None:
+        """Plan Addendum 5 G2: gift order persists recipient_name/_phone,
+        echoes them in the DTO, and does NOT overwrite the customer's
+        saved delivery_address.
+        """
+        await BasketRepository(session).add_or_increment(
+            customer.id, product.id, Decimal("1"),
+        )
+        await session.commit()
+
+        recipient_address = "Flat 4B, Pinecrest, Kothrud, Pune 411038"
+        response = await api_client.post(
+            "/api/v1/orders",
+            json={
+                "phone": customer.phone,
+                "channel": "whatsapp",
+                "delivery_address": recipient_address,
+                "is_gift_order": True,
+                "recipient_name": "Sunita Bhargava",
+                "recipient_phone": "9898765432",
+            },
+        )
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert data["is_gift_order"] is True
+        assert data["recipient_name"] == "Sunita Bhargava"
+        assert data["recipient_phone"] == "9898765432"
+        assert data["delivery_location"] == recipient_address
+
+        # Customer's saved address must be untouched — gift orders don't
+        # update it (would poison the customer's next self-order prefill).
+        await session.refresh(customer)
+        assert customer.delivery_address is None
+
+    async def test_gift_order_without_recipient_name_rejected(
+        self,
+        session: AsyncSession,
+        api_client: httpx.AsyncClient,
+        customer: Customer,
+        product: Product,
+    ) -> None:
+        """is_gift_order=True without recipient_name must 422 at Pydantic."""
+        await BasketRepository(session).add_or_increment(
+            customer.id, product.id, Decimal("1"),
+        )
+        await session.commit()
+        response = await api_client.post(
+            "/api/v1/orders",
+            json={
+                "phone": customer.phone,
+                "channel": "whatsapp",
+                "delivery_address": "Flat 4B, Kothrud, Pune",
+                "is_gift_order": True,
+                # recipient_name intentionally omitted
+            },
+        )
+        assert response.status_code == 422
 
     async def test_places_and_clears_basket(
         self,
@@ -82,7 +212,11 @@ class TestPlaceOrder:
 
         response = await api_client.post(
             "/api/v1/orders",
-            json={"phone": customer.phone, "channel": "whatsapp"},
+            json={
+                "phone": customer.phone,
+                "channel": "whatsapp",
+                "delivery_address": "Flat 302, Siddhivinayak Heights, Baner, Pune 411045",
+            },
         )
         assert response.status_code == 200
         data = response.json()["data"]
@@ -119,7 +253,11 @@ class TestPlaceOrder:
         with pytest.raises(RuntimeError, match="simulated create failure"):
             await api_client.post(
                 "/api/v1/orders",
-                json={"phone": customer.phone, "channel": "whatsapp"},
+                json={
+                "phone": customer.phone,
+                "channel": "whatsapp",
+                "delivery_address": "Flat 302, Siddhivinayak Heights, Baner, Pune 411045",
+            },
             )
 
         # Basket should be intact — rollback worked.

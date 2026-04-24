@@ -71,6 +71,12 @@ class Customer(Base):
     crm_recomputed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True,
     )
+    # Saved within-Pune delivery location — freeform text the customer
+    # last confirmed. Nullable because this column was added in migration
+    # 0002; customers created before it will prompt on their next order.
+    # The order_agent prompt drives the collection/confirmation flow; see
+    # plan Addendum 4.
+    delivery_address: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -133,6 +139,21 @@ class Order(Base):
     total: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     status: Mapped[str] = mapped_column(Text, nullable=False)
     delivery_date: Mapped[date_type] = mapped_column(Date, nullable=False)
+    # Snapshot of the delivery address the customer signed off on at
+    # placement time. Decouples per-order packing slips from
+    # Customer.delivery_address, which may drift between orders. Nullable
+    # for orders placed before migration 0002; the API schema enforces
+    # non-empty for new orders.
+    delivery_location: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Gift-order fields (migration 0003, plan Addendum 5). When
+    # is_gift_order is True, recipient_name must be non-empty (enforced
+    # at API layer via Pydantic). The ordering customer is still
+    # `customer_id` — this block records who the delivery is for.
+    is_gift_order: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("FALSE"),
+    )
+    recipient_name: Mapped[str | None] = mapped_column(Text, nullable=True)
+    recipient_phone: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

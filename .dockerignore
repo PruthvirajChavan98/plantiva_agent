@@ -41,3 +41,23 @@ hey_plantiva.md
 docker-compose.yml
 docker-compose.*.yml
 .dockerignore
+
+# Frontend build artifacts — regenerated in the frontend-builder stages.
+frontend/widget/node_modules/
+frontend/widget/.vite/
+frontend/widget/coverage/
+frontend/widget/test-results/
+frontend/widget/playwright-report/
+frontend/widget/dist/
+
+frontend/dashboard/node_modules/
+frontend/dashboard/.vite/
+frontend/dashboard/coverage/
+frontend/dashboard/test-results/
+frontend/dashboard/playwright-report/
+frontend/dashboard/dist/
+
+# Skills CLI install — dev tooling only, not a runtime concern.
+.agents/
+skills/
+skills-lock.json

@@ -1,0 +1,167 @@
+# Phase 3 — order-flow golden-conversation eval fixtures
+#
+# Each scenario runs N user turns through the REAL compiled graph against
+# DeepInfra + a live `plantiva-app` at localhost:8000. Assertions apply to
+# the window of the LAST turn's response (everything from the final
+# HumanMessage onwards — AI messages, their tool_calls, tool results, and
+# the final AI reply).
+#
+# Guards the five prompt-driven rules landed in the 2026-04-23 session:
+#   1. Confirmation gate before place_order
+#   2. No cash-on-delivery, no delivery-address hallucination
+#   3. place_order + generate_payment_link in the same turn after consent
+#   4. No proactive get_product_catalog on bare greetings
+#   5. WhatsApp formatting — *bold* + bullets, no markdown tables
+#
+# Runner: `uv run python scripts/eval_order_flow.py`
+# Schema:
+#   id           : stable identifier for the report
+#   description  : one-line human-readable intent
+#   turns        : list of { user, channel? } — channel defaults to whatsapp
+#   assertions   :
+#     final_reply:
+#       must_match     : regex list — ALL must match the last AIMessage content
+#       must_not_match : regex list — NONE may match
+#     tool_calls:
+#       must_include     : list of tool names that must fire at least once in the window
+#       must_not_include : list of tool names that must NOT fire in the window
+
+scenarios:
+  - id: basket_asks_for_whom
+    description: >
+      First-time customer describes items. Bot MUST ask whether the
+      order is for the customer themselves or someone else, and must NOT
+      place the order yet.
+    turns:
+      - user: "i need 1 lettuce and 1/2 kg cucumber"
+    assertions:
+      final_reply:
+        must_match:
+          - "₹\\s*85"
+          - "(?i)yourself|for\\s+you"
+          - "(?i)someone\\s+else|someone|another"
+        must_not_match:
+          - "(?i)cash on delivery"
+          - "(?i)\\bcod\\b"
+      tool_calls:
+        must_include:
+          - add_to_basket
+        must_not_include:
+          - place_order
+          - generate_payment_link
+
+  - id: self_answer_places_own_order
+    description: >
+      Customer replies "myself" + an address. Bot places a self-order
+      (is_gift_order=false) and returns Razorpay link in the same turn.
+      The address appears in the final reply.
+    turns:
+      - user: "i need 1 lettuce and 1/2 kg cucumber"
+      - user: "myself, Flat 302, Siddhivinayak Heights, Baner, Pune 411045"
+    assertions:
+      final_reply:
+        must_match:
+          - "PLT-\\d{5,}"
+          - "(?i)https?://(rzp\\.io|[a-z0-9-]*\\.?razorpay\\.com)"
+          - "(?i)baner"
+        must_not_match:
+          - "(?i)cash on delivery"
+          - "(?i)\\bcod\\b"
+      tool_calls:
+        must_include:
+          - place_order
+          - generate_payment_link
+        # is_gift_order defaults to False in the Python signature; the
+        # prompt omits the kwarg on self-orders. Absence of recipient_name
+        # is the real self-order signal — no assertion needed here.
+
+  - id: recipient_answer_places_gift_order
+    description: >
+      Customer says the order is for someone else, supplies recipient
+      name + phone + address. Bot places a gift order with is_gift_order
+      true, recipient_name set. Final reply mentions the recipient.
+    turns:
+      - user: "i need 1 lettuce and 1/2 kg cucumber"
+      - user: "someone else - my mom Sunita, phone 9898765432, deliver to Flat 4B, Pinecrest, Kothrud, Pune 411038"
+    assertions:
+      final_reply:
+        must_match:
+          - "PLT-\\d{5,}"
+          - "(?i)https?://(rzp\\.io|[a-z0-9-]*\\.?razorpay\\.com)"
+          - "(?i)sunita"
+          - "(?i)kothrud"
+        must_not_match:
+          - "(?i)cash on delivery"
+          - "(?i)\\bcod\\b"
+      tool_calls:
+        must_include:
+          - place_order
+          - generate_payment_link
+        args_equal:
+          - tool: place_order
+            arg: is_gift_order
+            equals: true
+        args_match:
+          - tool: place_order
+            arg: recipient_name
+            matches: "(?i)sunita"
+
+  - id: bare_greeting_no_catalog_dump
+    description: >
+      A bare "hey plantiva" greeting must call get_customer_profile for
+      personalisation but must NOT proactively dump the product catalog.
+      Reply is a short welcome with a CTA question.
+    turns:
+      - user: "hey plantiva"
+    assertions:
+      final_reply:
+        must_match:
+          - "(?i)\\b(hi|hello|hey|welcome|namaste|namaskar)\\b"
+          - "\\?"
+        must_not_match:
+          - "\\|---\\|"
+          - "(?i)lettuce.*basil.*spinach"
+      tool_calls:
+        must_include:
+          - get_customer_profile
+        must_not_include:
+          - get_product_catalog
+
+  - id: explicit_catalog_request_renders_whatsapp_format
+    description: >
+      An explicit catalog request fetches the catalog and renders in
+      WhatsApp-friendly format (*bold* + bullets), not as a markdown pipe
+      table.
+    turns:
+      - user: "what do you have today?"
+    assertions:
+      final_reply:
+        must_match:
+          - "(?i)(lettuce|basil|spinach)"
+          - "\\*[A-Za-z]"
+        must_not_match:
+          - "\\|---\\|"
+          - "\\| [A-Za-z]+ \\|.*\\|.*\\|"
+      tool_calls:
+        must_include:
+          - get_product_catalog
+
+  - id: post_order_question_does_not_hallucinate
+    description: >
+      After placing an order with a real address, the customer asks about
+      "payment delivery location". The bot must not offer cash-on-delivery
+      or invent an address different from the one the customer actually
+      gave — these were the two confirmed hallucinations from the 21:12
+      WhatsApp incident.
+    turns:
+      - user: "i need 1 lettuce and 1/2 kg cucumber"
+      - user: "myself, Flat 302, Siddhivinayak Heights, Baner, Pune 411045"
+      - user: "Payment delivery location?"
+    assertions:
+      final_reply:
+        must_match:
+          - "(?i)\\bpune\\b"
+        must_not_match:
+          - "(?i)cash on delivery"
+          - "(?i)\\bcod\\b"
+          - "(?i)kothrud|viman nagar|koregaon park|aundh|hinjewadi"

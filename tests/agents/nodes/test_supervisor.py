@@ -22,10 +22,13 @@ if TYPE_CHECKING:
 
 
 class _FakeSettings:
-    """Minimal stand-in for `Settings` — just the one field the node reads."""
+    """Minimal stand-in for `Settings` — fields the supervisor node reads."""
 
-    def __init__(self, key: str = "fake-groq-key") -> None:
-        self.groq_api_key = _FakeSecret(key)
+    def __init__(self, key: str = "fake-deepinfra-key") -> None:
+        self.deepinfra_api_key = _FakeSecret(key)
+        self.groq_api_key = _FakeSecret("fake")
+        self.llm_request_timeout_seconds = 20.0
+        self.llm_max_retries = 3
 
 
 class _FakeSecret:
@@ -117,3 +120,73 @@ class TestSupervisorNode:
         assert messages[0].type == "system"
         assert "supervisor" in messages[0].content.lower()
         assert messages[1].type == "human"
+
+
+class TestBareDestinationSalvage:
+    """Regression guard for 2026-04-23 22:16 IST incident — DeepInfra's
+    `gpt-oss-120b` occasionally returns a bare destination string instead
+    of the `json_schema`-contracted `{"destination": ..., "reason": ...}`.
+    `_salvage_bare_destination` recovers the route; truly malformed output
+    still raises so the webhook's generic-error fallback fires.
+    """
+
+    def _install_raising_router(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        llm_output: str,
+    ) -> None:
+        from langchain_core.exceptions import OutputParserException  # noqa: PLC0415
+
+        async def _raise(*_a: Any, **_k: Any) -> None:
+            raise OutputParserException(
+                f"Invalid json output: {llm_output}",
+                llm_output=llm_output,
+            )
+
+        fake_runnable = AsyncMock()
+        fake_runnable.ainvoke = _raise
+        monkeypatch.setattr(
+            supervisor_mod, "_build_router",
+            lambda _s: fake_runnable,
+        )
+
+    @pytest.mark.parametrize(
+        "raw_output", ["order_agent", "faq_agent", "payment_agent", "end"],
+    )
+    async def test_bare_valid_destination_is_salvaged(
+        self, monkeypatch: pytest.MonkeyPatch, raw_output: str,
+    ) -> None:
+        self._install_raising_router(monkeypatch, raw_output)
+        result = await supervisor_mod.supervisor_node(
+            _state("i want spinach"), _config(),
+        )
+        expected_goto = END if raw_output == "end" else raw_output
+        assert result.goto == expected_goto
+
+    @pytest.mark.parametrize(
+        "raw_output", [" order_agent ", '"faq_agent"', "'end'"],
+    )
+    async def test_bare_destination_is_trimmed_before_salvage(
+        self, monkeypatch: pytest.MonkeyPatch, raw_output: str,
+    ) -> None:
+        self._install_raising_router(monkeypatch, raw_output)
+        result = await supervisor_mod.supervisor_node(
+            _state("i want spinach"), _config(),
+        )
+        assert result.goto in {
+            "order_agent", "faq_agent", "payment_agent", END,
+        }
+
+    async def test_truly_malformed_output_still_raises(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from langchain_core.exceptions import OutputParserException  # noqa: PLC0415
+
+        self._install_raising_router(
+            monkeypatch, "some garbage that isn't a destination",
+        )
+        # Webhook layer catches this and produces GENERIC_ERROR_REPLY.
+        with pytest.raises(OutputParserException):
+            await supervisor_mod.supervisor_node(
+                _state("i want spinach"), _config(),
+            )

@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
-from langchain_core.messages import AIMessage, HumanMessage
 
 from app.api.schemas.webhooks import (
     RazorpayPaymentLinkEvent,
@@ -31,7 +30,13 @@ from app.db.repositories import (
     OrderRepository,
     PaymentRepository,
 )
+from app.services.graph_invoker import invoke_graph
 from app.services.razorpay_client import RazorpayClient
+from app.services.reply_errors import (
+    GRAPH_EMPTY_REPLY,
+    classify_error_reply,
+)
+from app.services.service_area import is_in_pune_service_area
 from app.services.waha_client import normalize_phone, to_waha_chat_id
 
 if TYPE_CHECKING:
@@ -45,16 +50,47 @@ _CONFIRMATION_TEMPLATE = (
     "We'll send another note once it's out for delivery. Thank you!"
 )
 
-_RATE_LIMIT_REPLY = (
-    "One moment please — we're a bit busy right now. Could you try again in a few seconds?"
+_VOICE_FALLBACK_REPLY = (
+    "Sorry, I couldn't hear that clearly. Could you type your message?"
 )
-_GENERIC_ERROR_REPLY = (
-    "Sorry, something went wrong on our side. Please try again in a moment — "
-    "our team has been notified."
+_VOICE_MESSAGE_TYPES = frozenset({"audio", "voice", "ptt"})
+_LOCATION_MESSAGE_TYPE = "location"
+
+# Rejection text when a shared pin falls outside the Pune service-area
+# bbox. Kept at module scope so the webhook tests can assert on it
+# verbatim, and so ops / translators see the exact copy in one place.
+_OUT_OF_AREA_REPLY = (
+    "Thanks for the pin, but that location is outside our Pune delivery "
+    "area. Plantiva delivers within Pune only. Please share a pin within "
+    "Pune, or type a Pune address like \"Flat 3B, Oakwood Society, Baner\"."
 )
-_GRAPH_EMPTY_REPLY = (
-    "I'm not sure how to help with that yet. Could you rephrase?"
-)
+
+
+def _format_location_pin(
+    *,
+    latitude: float,
+    longitude: float,
+    name: str | None,
+    address: str | None,
+) -> str:
+    """Render a WhatsApp location-share as a text block the agent treats
+    as a delivery address.
+
+    Format is deliberately fixed — golden-eval asserts on it, and the
+    order_agent prompt tells the model to pass this whole block verbatim
+    as the ``delivery_address`` when calling ``place_order``. Ops opens
+    the Google Maps URL at packing time.
+    """
+    lines = [
+        "[shared location pin]",
+        f"Coordinates: {latitude:.6f}, {longitude:.6f}",
+        f"https://maps.google.com/?q={latitude:.6f},{longitude:.6f}",
+    ]
+    if name:
+        lines.append(f"Name: {name}")
+    if address:
+        lines.append(f"Address: {address}")
+    return "\n".join(lines)
 
 
 # ------------------------- Razorpay webhook -------------------------
@@ -168,6 +204,15 @@ async def _process_razorpay_paid(
 # -------------------------- WhatsApp webhook --------------------------
 
 
+# WAHA Core advertises the HMAC algorithm via X-Webhook-Hmac-Algorithm;
+# default (when header absent) is SHA-512 per WAHA docs. We also accept
+# SHA-256 so older WAHA releases / custom deployments keep working.
+_WAHA_HMAC_ALGORITHMS: dict[str, Any] = {
+    "sha512": hashlib.sha512,
+    "sha256": hashlib.sha256,
+}
+
+
 def _verify_waha_signature(headers: Any, body: bytes, api_key: str) -> bool:
     """Verify inbound WAHA webhook authenticity.
 
@@ -175,25 +220,41 @@ def _verify_waha_signature(headers: Any, body: bytes, api_key: str) -> bool:
     accepts three valid auth proofs, any one of which satisfies the
     route:
 
-    1. ``X-Webhook-Hmac`` / ``X-Waha-Signature`` header whose value is
-       HMAC-SHA256(api_key, raw_body) as a hex digest.
-    2. ``X-Api-Key`` header that matches ``api_key`` exactly
+    1. ``X-Webhook-Hmac`` header whose value is
+       HMAC-<algo>(api_key, raw_body) as a hex digest, where ``<algo>``
+       is dictated by ``X-Webhook-Hmac-Algorithm`` (``sha512`` is
+       WAHA Core's default when the header is absent).
+    2. ``X-Waha-Signature`` header with the same HMAC shape (legacy
+       header name preserved from older WAHA editions).
+    3. ``X-Api-Key`` header that matches ``api_key`` exactly
        (constant-time compare).
 
     All comparisons use ``hmac.compare_digest``. A missing + mismatched
     combination returns False. See ``docs/phase3_webhook_auth.md`` for
     the fallback-order rationale.
     """
-    expected_hmac = hmac.new(
-        api_key.encode("utf-8"), body, hashlib.sha256,
-    ).hexdigest()
+    algo_name = headers.get("X-Webhook-Hmac-Algorithm", "").lower() or "sha512"
+    hmac_algo = _WAHA_HMAC_ALGORITHMS.get(algo_name)
     candidate_hmacs = [
         headers.get("X-Webhook-Hmac", ""),
         headers.get("X-Waha-Signature", ""),
     ]
-    for candidate in candidate_hmacs:
-        if candidate and hmac.compare_digest(expected_hmac, candidate):
-            return True
+    if hmac_algo is not None:
+        expected_hmac = hmac.new(
+            api_key.encode("utf-8"), body, hmac_algo,
+        ).hexdigest()
+        for candidate in candidate_hmacs:
+            if candidate and hmac.compare_digest(expected_hmac, candidate):
+                return True
+        # Belt-and-braces: if a caller advertised `sha512` but actually
+        # used sha256 (seen on some older mirrors), try sha256 too.
+        if algo_name != "sha256":
+            fallback = hmac.new(
+                api_key.encode("utf-8"), body, hashlib.sha256,
+            ).hexdigest()
+            for candidate in candidate_hmacs:
+                if candidate and hmac.compare_digest(fallback, candidate):
+                    return True
     api_key_header = headers.get("X-Api-Key", "")
     return bool(api_key_header) and hmac.compare_digest(api_key, api_key_header)
 
@@ -216,8 +277,14 @@ async def whatsapp_webhook(
         return WebhookAck()
 
     message = event.data.message
-    if message.type != "chat":
-        # Phase 4 handles audio; other types intentionally dropped.
+    if (
+        message.type != "chat"
+        and message.type not in _VOICE_MESSAGE_TYPES
+        and message.type != _LOCATION_MESSAGE_TYPE
+    ):
+        # Phase 4 handles voice/audio/ptt; G1 (plan Addendum 5) handles
+        # location. Other types (image, document, …) are intentionally
+        # dropped until a future phase.
         _logger.info(
             "webhook.whatsapp.skipped_type",
             message_type=message.type, message_id=message.id,
@@ -241,7 +308,73 @@ async def whatsapp_webhook(
         "webhook.whatsapp.received",
         message_id=message.id,
         phone=phone,
+        message_type=message.type,
     )
+
+    if message.type in _VOICE_MESSAGE_TYPES:
+        media_url = message.media.url if message.media is not None else None
+        mimetype = (
+            message.media.mimetype if message.media is not None else None
+        ) or "audio/ogg"
+        background.add_task(
+            _process_inbound_voice,
+            fastapi_app=request.app,
+            phone=phone,
+            chat_id=message.sender,
+            media_url=media_url,
+            mimetype=mimetype,
+            message_id=message.id,
+        )
+        return WebhookAck()
+
+    if message.type == _LOCATION_MESSAGE_TYPE:
+        if message.location is None:
+            # Validator couldn't coerce coords — WAHA shape we don't know.
+            # Drop gracefully and let the customer re-share as text.
+            _logger.warning(
+                "webhook.whatsapp.location_malformed",
+                message_id=message.id,
+                phone=phone,
+            )
+            return WebhookAck()
+        if not is_in_pune_service_area(
+            message.location.latitude, message.location.longitude,
+        ):
+            # Pin is outside Pune — reject with a direct WAHA reply so
+            # the customer sees immediate feedback. No graph invocation,
+            # no order created, no tokens spent. See plan Addendum 6.
+            _logger.warning(
+                "webhook.whatsapp.location_out_of_area",
+                message_id=message.id,
+                phone=phone,
+                latitude=message.location.latitude,
+                longitude=message.location.longitude,
+            )
+            try:
+                await request.app.state.waha_client.send_text(
+                    message.sender, _OUT_OF_AREA_REPLY,
+                )
+            except Exception:  # noqa: BLE001 — never crash the handler on send failure
+                _logger.exception(
+                    "webhook.whatsapp.out_of_area_reply_failed",
+                    message_id=message.id, phone=phone,
+                )
+            return WebhookAck()
+        text = _format_location_pin(
+            latitude=message.location.latitude,
+            longitude=message.location.longitude,
+            name=message.location.name,
+            address=message.location.address,
+        )
+        background.add_task(
+            _process_inbound_whatsapp,
+            fastapi_app=request.app,
+            phone=phone,
+            chat_id=message.sender,
+            text=text,
+            message_id=message.id,
+        )
+        return WebhookAck()
 
     background.add_task(
         _process_inbound_whatsapp,
@@ -267,16 +400,22 @@ async def _process_inbound_whatsapp(
             await CustomerRepository(session).upsert(phone, "whatsapp")
             await session.commit()
 
-        reply = await _invoke_graph_for_inbound(fastapi_app, phone, text)
+        reply = await invoke_graph(
+            fastapi_app,
+            thread_id=phone,
+            customer_phone=phone,
+            channel="whatsapp",
+            text=text,
+        )
     except Exception as exc:  # noqa: BLE001 — never crash the background worker
-        reply = _classify_error_reply(exc)
+        reply = classify_error_reply(exc)
         _logger.exception(
             "webhook.whatsapp.graph_error",
             message_id=message_id, phone=phone,
         )
 
     if not reply:
-        reply = _GRAPH_EMPTY_REPLY
+        reply = GRAPH_EMPTY_REPLY
 
     try:
         await fastapi_app.state.waha_client.send_text(chat_id, reply)
@@ -287,44 +426,130 @@ async def _process_inbound_whatsapp(
         )
 
 
-async def _invoke_graph_for_inbound(
-    fastapi_app: FastAPI, phone: str, text: str,
-) -> str:
-    """Run one graph turn for ``phone`` and return the reply text."""
-    settings = fastapi_app.state.settings
-    config: dict[str, Any] = {
-        "configurable": {
-            "thread_id": phone,
-            "settings": settings,
-            "http_client": fastapi_app.state.http_client,
-            "base_url": "http://localhost:8000",
-            "internal_secret": settings.internal_shared_secret.get_secret_value(),
-            "customer_phone": phone,
-            "channel": "whatsapp",
-        },
-    }
-    state: dict[str, Any] = {
-        "messages": [HumanMessage(content=text)],
-        "customer_phone": phone,
-        "channel": "whatsapp",
-    }
-    result = await fastapi_app.state.graph.ainvoke(state, config)
-    messages = result.get("messages", [])
-    # Walk backwards; first AIMessage with string content is the reply.
-    for msg in reversed(messages):
-        if isinstance(msg, AIMessage) and isinstance(msg.content, str) and msg.content.strip():
-            return msg.content.strip()
-    return ""
+async def _process_inbound_voice(
+    fastapi_app: FastAPI,
+    phone: str,
+    chat_id: str,
+    media_url: str | None,
+    mimetype: str,
+    message_id: str,
+) -> None:
+    """Voice-note counterpart to ``_process_inbound_whatsapp``.
 
+    Download → transcribe → feed transcript into the same graph entry
+    point as typed messages. On any failure in the voice-only leg
+    (missing URL, download failure, transcription failure), reply with
+    a spec-mandated fallback asking the customer to type instead. The
+    graph leg reuses ``_classify_error_reply`` so Groq rate limits and
+    generic errors look the same to the customer regardless of input
+    modality.
+    """
+    if not media_url:
+        _logger.warning(
+            "webhook.voice.missing_media_url", message_id=message_id, phone=phone,
+        )
+        await _safe_send(fastapi_app, chat_id, _VOICE_FALLBACK_REPLY, message_id, phone)
+        return
 
-def _classify_error_reply(exc: Exception) -> str:
-    """Pick a short customer-facing reply based on the exception class."""
-    # Lazy import — litellm is a heavy transitive; keep it off the hot
-    # request path by only importing when an exception fires.
     try:
-        from litellm.exceptions import RateLimitError  # noqa: PLC0415
-    except ImportError:
-        RateLimitError = None  # type: ignore[assignment,misc]
-    if RateLimitError is not None and isinstance(exc, RateLimitError):
-        return _RATE_LIMIT_REPLY
-    return _GENERIC_ERROR_REPLY
+        audio_bytes, detected_mimetype = (
+            await fastapi_app.state.waha_client.download_media(media_url)
+        )
+    except Exception:
+        _logger.exception(
+            "webhook.voice.download_error",
+            message_id=message_id, phone=phone, media_url=media_url,
+        )
+        await _safe_send(fastapi_app, chat_id, _VOICE_FALLBACK_REPLY, message_id, phone)
+        return
+
+    # WAHA headers win over the webhook-declared mimetype — the body is
+    # what the transcriber actually sees. Fall back to the webhook
+    # value only when the download didn't surface a usable type.
+    effective_mimetype = (
+        detected_mimetype
+        if detected_mimetype and detected_mimetype != "application/octet-stream"
+        else mimetype
+    )
+
+    # Upsert customer FIRST so a voice-only first-touch still creates
+    # the row (same behaviour as typed first-touch).
+    try:
+        async with fastapi_app.state.db_session_factory() as session:
+            await CustomerRepository(session).upsert(phone, "whatsapp")
+            await session.commit()
+    except Exception:
+        _logger.exception(
+            "webhook.voice.upsert_error", message_id=message_id, phone=phone,
+        )
+        await _safe_send(fastapi_app, chat_id, _VOICE_FALLBACK_REPLY, message_id, phone)
+        return
+
+    try:
+        transcript = await fastapi_app.state.transcriber.transcribe(
+            audio_bytes, effective_mimetype,
+        )
+    except Exception:
+        _logger.exception(
+            "webhook.voice.transcription_error",
+            message_id=message_id, phone=phone, audio_bytes=len(audio_bytes),
+        )
+        await _safe_send(fastapi_app, chat_id, _VOICE_FALLBACK_REPLY, message_id, phone)
+        return
+
+    if not transcript.text.strip():
+        _logger.info(
+            "webhook.voice.empty_transcript",
+            message_id=message_id, phone=phone,
+            language=transcript.language,
+            actual_seconds=transcript.actual_seconds,
+        )
+        await _safe_send(fastapi_app, chat_id, _VOICE_FALLBACK_REPLY, message_id, phone)
+        return
+
+    _logger.info(
+        "webhook.voice.transcribed",
+        message_id=message_id, phone=phone,
+        language=transcript.language,
+        actual_seconds=transcript.actual_seconds,
+        billed_seconds=transcript.billed_seconds,
+        latency_ms=transcript.latency_ms,
+        transcript_chars=len(transcript.text),
+    )
+
+    try:
+        reply = await invoke_graph(
+            fastapi_app,
+            thread_id=phone,
+            customer_phone=phone,
+            channel="whatsapp",
+            text=transcript.text,
+        )
+    except Exception as exc:  # noqa: BLE001
+        reply = classify_error_reply(exc)
+        _logger.exception(
+            "webhook.voice.graph_error", message_id=message_id, phone=phone,
+        )
+
+    if not reply:
+        reply = GRAPH_EMPTY_REPLY
+    await _safe_send(fastapi_app, chat_id, reply, message_id, phone)
+
+
+async def _safe_send(
+    fastapi_app: FastAPI,
+    chat_id: str,
+    text: str,
+    message_id: str,
+    phone: str,
+) -> None:
+    """Send a WhatsApp reply; swallow and log failures (never crash the worker)."""
+    try:
+        await fastapi_app.state.waha_client.send_text(chat_id, text)
+    except Exception:
+        _logger.exception(
+            "webhook.whatsapp.send_error",
+            message_id=message_id, phone=phone,
+        )
+
+

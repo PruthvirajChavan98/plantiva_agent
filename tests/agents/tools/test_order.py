@@ -113,8 +113,12 @@ class TestPlaceOrder:
                 "item_count": 1,
             },
         }
+        address = "Flat 302, Siddhivinayak Heights, Baner, Pune 411045"
         async with mock_client(lambda r: json_response(payload)) as (client, cap):
-            result = await place_order.ainvoke({}, tool_config(client, phone=_PHONE))
+            result = await place_order.ainvoke(
+                {"delivery_address": address},
+                tool_config(client, phone=_PHONE),
+            )
 
         assert result == payload
         req = cap.requests[0]
@@ -123,12 +127,16 @@ class TestPlaceOrder:
         body = req.read().decode()
         assert f'"phone":"{_PHONE}"' in body
         assert '"channel":"whatsapp"' in body
+        assert f'"delivery_address":"{address}"' in body
 
     async def test_empty_basket_error_pass_through(self) -> None:
         async with mock_client(
             lambda r: json_response({"ok": False, "error": "Your basket is empty"}),
         ) as (client, _):
-            result = await place_order.ainvoke({}, tool_config(client, phone=_PHONE))
+            result = await place_order.ainvoke(
+                {"delivery_address": "Flat 302, Baner, Pune"},
+                tool_config(client, phone=_PHONE),
+            )
         assert result == {"ok": False, "error": "Your basket is empty"}
 
 

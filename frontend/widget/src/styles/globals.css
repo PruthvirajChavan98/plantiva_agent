@@ -1,0 +1,27 @@
+@import "tailwindcss";
+
+/* Design tokens — the Tailwind v4 `@theme` mechanism. Every color the
+ * widget uses resolves through a token so we can rebrand without
+ * touching components. */
+@theme {
+  --color-plantiva-primary: oklch(43% 0.15 155);
+  --color-plantiva-primary-hover: oklch(36% 0.15 155);
+  --color-plantiva-user-bubble: oklch(92% 0.08 120);
+  --color-plantiva-user-ink: oklch(26% 0.09 130);
+  --color-plantiva-agent-bubble: oklch(99% 0 0);
+  --color-plantiva-agent-border: oklch(90% 0 0);
+  --color-plantiva-error: oklch(45% 0.18 25);
+  --color-plantiva-error-bg: oklch(96% 0.03 25);
+
+  --radius-panel: 0.75rem;
+  --radius-bubble: 0.75rem;
+  --radius-pill: 9999px;
+
+  --shadow-panel: 0 12px 36px oklch(0% 0 0 / 0.18);
+}
+
+/* Scope every widget rule so we cannot bleed into the host page. */
+.plantiva-widget,
+.plantiva-widget * {
+  box-sizing: border-box;
+}

@@ -103,7 +103,11 @@ async def test_order_link_webhook_confirms_order(
     # 1. Place the order (real API call, real DB writes).
     place_resp = await api_client.post(
         "/api/v1/orders",
-        json={"phone": customer.phone, "channel": "whatsapp"},
+        json={
+            "phone": customer.phone,
+            "channel": "whatsapp",
+            "delivery_address": "Flat 302, Baner, Pune 411045",
+        },
     )
     assert place_resp.status_code == 200, place_resp.text
     order_envelope = place_resp.json()

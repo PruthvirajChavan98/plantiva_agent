@@ -37,10 +37,10 @@ scripts/eval_supervisor.py --mode=e2e           # 8/15 (see residual risks)
 ## Residual risks
 
 - **E2E eval rate-limit (Groq free tier).** `--mode=e2e` runs each case as a full ReAct loop with up to 10 tool schemas inlined in the prompt. Single-request token counts observed at 8.6–9.3K, over the free-tier 8000 TPM cap. 7 of 15 cases fail with `rate_limit_exceeded` / "Request too large". Resolution paths:
-  1. Upgrade Groq tier (Dev tier raises TPM cap).
+  1. Upgrade Groq tier (Dev tier raises TPM cap) — **still the primary resolution path.**
   2. Reduce per-agent tool count (out of scope — spec requires these tools).
   3. Stream eval with ≥60s pacing.
-  Routing-only 15/15 already satisfies spec DoD item 5 (≥10 correct routes). Phase 3 live traffic is one request at a time — TPM exhaustion is an eval-only concern.
+  Routing-only 15/15 already satisfies spec DoD item 5 (≥10 correct routes). Phase 3 live traffic was assumed to be one request at a time, keeping TPM exhaustion eval-only — **2026-04-21 incident proved that assumption too optimistic for real FAQ turns.** See `docs/residual_risks.md#groq-free-tier-tpm-cap` for the 2026-04-22 transient-retry mitigation (ChatLiteLLM `max_retries=3` + `request_timeout=20 s`); it absorbs transient 429s but does not eliminate the underlying cap.
 - **WAHA not in dev stack.** `docker-compose.yml` omits WAHA by default (Phase 3 deliverable). `/health` reports `"waha": "unhealthy"` which is expected; Postgres + Redis both green.
 - **`redisvl` upstream deprecation warning.** Filtered with explicit attribution in `pyproject.toml::[tool.pytest.ini_options].filterwarnings`. Upgrade path: `redisvl ≥0.18` once `langgraph-checkpoint-redis` bumps its floor.
 

@@ -1,15 +1,21 @@
 # Plantiva production reverse proxy.
 #
-# Exposes ONLY the webhook surfaces (WAHA + Razorpay) and the `/health`
-# readiness probe to the public internet. Everything else — `/api/v1/*`
-# internal APIs, `/docs`, checkpointer state, etc. — stays inside the
-# Docker network, reachable only to the app container.
+# Exposes only the webhook + widget + /health surfaces to the public
+# internet. Everything else — `/api/v1/*` internal APIs, `/internal/*`,
+# `/docs`, checkpointer state, etc. — stays inside the Docker network,
+# reachable only to the app container.
 #
 # Auth is still enforced inside the app:
 #   - /webhook/whatsapp   → HMAC over WAHA_API_KEY
 #   - /webhook/razorpay   → HMAC over RAZORPAY_WEBHOOK_SECRET
 #   - /health             → unauthenticated (no sensitive data)
+#   - /widget/ws          → origin allow-list + per-session rate limit
+#   - /widget/audio       → X-Widget-Session header + 25 MiB cap + rate limit
+#   - /widget/static/*    → unauth static assets (JS/CSS/demo HTML)
+#   - /staff/*            → HTTP Basic auth enforced by FastAPI
+#                           (Phase 8 — dashboard SPA + /staff/orders|customers|actions)
 #   - /api/v1/*           → NOT routed here; deny-by-default 404
+#   - /internal/*         → NOT routed here; deny-by-default 404
 #
 # TLS terminated by Caddy's built-in ACME. Update `plantiva.example.com`
 # + the `email` line to real values before deploying. TLS certs live in
@@ -25,19 +31,52 @@
 plantiva.example.com {
 	# Allow-list: only these prefixes reach the app. Everything else
 	# returns 404 so scanners don't fingerprint us via error pages.
-	@public {
+	#
+	# Phase 7 adds widget surfaces; each has its own handle block so
+	# body caps + transport settings can diverge.
+	@webhooks {
 		path /webhook/whatsapp /webhook/razorpay /health
 	}
-	handle @public {
-		# X-Forwarded-For / X-Forwarded-Proto are passed through
-		# automatically by Caddy's reverse_proxy.
+	@widget_ws {
+		path /widget/ws
+	}
+	@widget_audio {
+		path /widget/audio
+	}
+	@widget_static {
+		path /widget/static/*
+	}
+	# Phase 8 staff dashboard — SPA assets + JSON APIs. Basic auth
+	# enforced inside FastAPI; Caddy proxies the Authorization header
+	# through unchanged. Exact `/staff` + prefix `/staff/*` both covered.
+	@staff {
+		path /staff /staff/*
+	}
+
+	handle @webhooks {
 		reverse_proxy app:8000 {
-			# Hard request-body cap — incoming webhook payloads are
-			# ≤10 KB in practice. Reject anything larger early.
+			# Hard request-body cap — webhook payloads are ≤10 KB.
 			transport http {
 				read_buffer 16384
 			}
 		}
+	}
+	handle @widget_ws {
+		# WebSocket upgrade passthrough is Caddy 2's default.
+		reverse_proxy app:8000
+	}
+	handle @widget_audio {
+		# Voice uploads: 25 MiB audio + form boundaries → 26 MiB cap.
+		request_body {
+			max_size 26MB
+		}
+		reverse_proxy app:8000
+	}
+	handle @widget_static {
+		reverse_proxy app:8000
+	}
+	handle @staff {
+		reverse_proxy app:8000
 	}
 
 	# Everything else: silently 404. Do NOT leak server identity.

@@ -37,13 +37,18 @@ class RedisDedupStore:
         self._redis = redis
         self._ttl = ttl_seconds
 
-    async def mark_seen(self, key: str) -> bool:
+    async def mark_seen(self, key: str, *, ttl_seconds: int | None = None) -> bool:
         """Record ``key`` as seen. Return ``True`` on first sight, ``False`` on retry.
 
         Atomic via ``SET ... NX EX`` — no race between check-and-set.
+        Per-call ``ttl_seconds`` overrides the store default (Phase 5 uses
+        30 h for notify keys vs. the default 7 days for webhook keys).
         """
         namespaced = f"{_KEY_NAMESPACE}{key}"
-        result = await self._redis.set(namespaced, "1", nx=True, ex=self._ttl)
+        effective_ttl = ttl_seconds if ttl_seconds is not None else self._ttl
+        result = await self._redis.set(
+            namespaced, "1", nx=True, ex=effective_ttl,
+        )
         return bool(result)
 
     async def has_been_seen(self, key: str) -> bool:

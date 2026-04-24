@@ -1,17 +1,17 @@
 """Tests for `app.agents.nodes.specialists` — wrappers + factories.
 
 Factories are mocked: we don't spin up real `create_agent` instances or
-hit Groq. Each test patches the relevant `_build_*_agent` to return a
-fake runnable that echoes a canned response.
+hit DeepInfra. Each test patches the relevant `_build_*_agent` to return
+a fake runnable that echoes a canned response.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import AsyncMock
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.graph import END
 
 from app.agents.nodes import specialists as specialists_mod
@@ -32,13 +32,18 @@ class _FakeSecret:
 class _FakeSettings:
     def __init__(self) -> None:
         self.groq_api_key = _FakeSecret("fake")
+        self.deepinfra_api_key = _FakeSecret("fake")
+        self.llm_request_timeout_seconds = 20.0
+        self.llm_max_retries = 3
 
 
-def _state() -> PlantivaChatState:
+def _state(
+    *, channel: Literal["whatsapp", "web"] = "whatsapp",
+) -> PlantivaChatState:
     return {
         "messages": [HumanMessage(content="Hi, I want 2 spinach")],
         "customer_phone": "+911234567890",
-        "channel": "whatsapp",
+        "channel": channel,
     }
 
 
@@ -131,12 +136,61 @@ class TestNewMessageSlicing:
             monkeypatch, "_build_order_agent", "got it",
         )
         state = _state()
-        input_count = len(state["messages"])
         result = await specialists_mod.order_agent_node(state, _config())
 
         messages = result.update["messages"]  # type: ignore[index]
-        # Fake agent echoes 1 input + 1 new AI message = 2 total.
-        # Wrapper slices [input_count:] so only the 1 new message bubbles.
+        # WhatsApp channel prepends the format-hint SystemMessage, so the
+        # fake agent receives 2 input messages (hint + human) and echoes
+        # back 3 (hint + human + new AI). Wrapper slices off the input
+        # overlap → 1 new AI message bubbles up. The hint never reaches
+        # the customer.
         assert len(messages) == 1
         assert messages[0].content == "got it"
-        assert input_count == 1
+
+
+class TestChannelFormatHint:
+    """The WhatsApp format hint must be prepended on whatsapp turns and
+    omitted on web turns. Regression guard for the 2026-04-23 19:27 IST
+    incident where a real customer received a markdown-pipe table.
+    """
+
+    @pytest.mark.parametrize(
+        ("factory_name", "node"),
+        [
+            ("_build_order_agent", specialists_mod.order_agent_node),
+            ("_build_faq_agent", specialists_mod.faq_agent_node),
+            ("_build_payment_agent", specialists_mod.payment_agent_node),
+        ],
+    )
+    async def test_whatsapp_channel_prepends_format_hint(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        factory_name: str,
+        node: Any,
+    ) -> None:
+        fake = _install_fake_agent(monkeypatch, factory_name, "ok")
+        await node(_state(channel="whatsapp"), _config())
+
+        sent_messages = fake.ainvoke.call_args.args[0]["messages"]
+        assert isinstance(sent_messages[0], SystemMessage)
+        assert "whatsapp" in str(sent_messages[0].content).lower()
+
+    @pytest.mark.parametrize(
+        ("factory_name", "node"),
+        [
+            ("_build_order_agent", specialists_mod.order_agent_node),
+            ("_build_faq_agent", specialists_mod.faq_agent_node),
+            ("_build_payment_agent", specialists_mod.payment_agent_node),
+        ],
+    )
+    async def test_web_channel_omits_format_hint(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        factory_name: str,
+        node: Any,
+    ) -> None:
+        fake = _install_fake_agent(monkeypatch, factory_name, "ok")
+        await node(_state(channel="web"), _config())
+
+        sent_messages = fake.ainvoke.call_args.args[0]["messages"]
+        assert all(not isinstance(m, SystemMessage) for m in sent_messages)
